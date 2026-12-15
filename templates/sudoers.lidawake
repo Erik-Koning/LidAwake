@@ -1,0 +1,15 @@
+# Installed by lidawake.
+#
+# Lets @USER@ toggle lid-close sleep and Energy Mode without a password, so
+# the menu bar app can act on a click. Exact command lines only — sudo matches
+# the full argument vector, so this grants nothing beyond these eight calls.
+Cmnd_Alias LIDAWAKE_PMSET = /usr/bin/pmset -a disablesleep 1, \
+                            /usr/bin/pmset -a disablesleep 0, \
+                            /usr/bin/pmset -a lowpowermode 1, \
+                            /usr/bin/pmset -a lowpowermode 0, \
+                            /usr/bin/pmset -b lowpowermode 0, \
+                            /usr/bin/pmset -b lowpowermode 1, \
+                            /usr/bin/pmset -c lowpowermode 0, \
+                            /usr/bin/pmset -c lowpowermode 1
+
+@USER@ ALL=(root) NOPASSWD: LIDAWAKE_PMSET

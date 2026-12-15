@@ -1,0 +1,189 @@
+#!/bin/bash
+#
+# lidawake — keep this Mac awake, networked and locked while the lid is closed.
+#
+#   lidawake on                 lid close = screen locks, machine keeps running
+#   lidawake off                lid close = normal sleep, Energy Mode restored
+#   lidawake toggle
+#   lidawake status
+#   lidawake lowpower [on|off]  whether 'on' also forces Energy Mode: Low, battery
+#                               and AC alike (default: on)
+#
+# The menu bar app does the watching: it locks the screen when the lid closes
+# and runs 'off' at the battery floor or when the Mac gets too hot, so these
+# only happen while it's running.
+# Whether LidAwake is on or off, the app also stops idle sleep while the Mac
+# is on AC power with the lid open, so a locked screen keeps the network up.
+#
+set -euo pipefail
+
+PMSET=/usr/bin/pmset
+IOREG=/usr/sbin/ioreg
+DEFAULTS_DOMAIN=local.lidawake            # the app's bundle ID and LaunchAgent label prefix; build.sh sets it from LIDAWAKE_ID
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/lidawake"
+STATE_FILE="$STATE_DIR/saved-energy-mode"
+BATTERY_FLOOR=15        # % on battery at which the app switches the mode off. Only
+                        # printed here: the app enforces it (batteryFloor in LidAwake.swift).
+MAX_BATTERY_TEMP=40     # °C battery temperature at which the app switches the mode off,
+                        # as it does when macOS reports serious thermal pressure. Only
+                        # printed here (maxBatteryTemperature in LidAwake.swift).
+
+# Prompt for a password when a human is driving; never hang when the menu bar
+# app or the LaunchAgent calls us with no tty attached.
+if [[ -t 0 ]]; then SUDO=(sudo); else SUDO=(sudo -n); fi
+
+die() { printf 'lidawake: %s\n' "$*" >&2; exit 1; }
+
+# --- probes -------------------------------------------------------------------
+# No early-exit readers on ioreg/pmset pipes: with pipefail, a reader that quits
+# first makes the writer's SIGPIPE look like a failure.
+
+sleep_disabled() {
+  $PMSET -g | awk '/SleepDisabled/ {print $2; f=1} END {if (!f) print 0}'
+}
+
+# Energy Mode (lowpowermode) for one power source: b = battery, c = AC.
+lpm() {
+  $PMSET -g custom | awk -v want="$1" '
+    /^Battery Power:/ {blk = "b"; next}
+    /^AC Power:/      {blk = "c"; next}
+    blk == want && $1 == "lowpowermode" && !f {print $2; f = 1}
+  '
+}
+
+lid_closed() {
+  [[ "$($IOREG -r -k AppleClamshellState -d 4 |
+        awk -F'= ' '/AppleClamshellState/ && !f {print $2; f = 1}')" == "Yes" ]]
+}
+
+# Battery temperature in °C, or nothing on a Mac without a battery.
+# AppleSmartBattery reports hundredths of a degree (2975 = 29.75 °C).
+battery_temp() {
+  $IOREG -r -n AppleSmartBattery |
+    awk '$1 == "\"Temperature\"" && $2 == "=" && $3 > 0 && !f {printf "%.1f", $3 / 100; f = 1}'
+}
+
+screen_locked() {
+  [[ "$($IOREG -n Root -d1)" == *'"CGSSessionScreenIsLocked"=Yes'* ]]
+}
+
+app_running() {
+  pgrep -qx LidAwake
+}
+
+# The app's PreventUserIdleSystemSleep assertion, held on AC with the lid open.
+awake_on_ac_held() {
+  [[ "$($PMSET -g assertions)" == *'LidAwake: on AC power with the lid open'* ]]
+}
+
+low_power_pref() {    # 1 unless the user switched it off
+  [[ "$(defaults read "$DEFAULTS_DOMAIN" LowPowerWhenOn 2>/dev/null)" == "0" ]] && echo 0 || echo 1
+}
+
+# --- actions ------------------------------------------------------------------
+
+pm() {
+  "${SUDO[@]}" $PMSET "$@" || die "'sudo pmset $*' failed.
+Re-run install.sh to put the sudoers rule back, or check: sudo -l /usr/bin/pmset"
+}
+
+snapshot_energy_mode() {
+  mkdir -p "$STATE_DIR"
+  printf 'battery=%s\nac=%s\n' "$(lpm b)" "$(lpm c)" > "$STATE_FILE"
+}
+
+# Put Energy Mode back the way the user had it. Returns 1 (without touching
+# pmset) if the snapshot is unreadable, so callers can carry on regardless.
+restore_energy_mode() {
+  [[ -f "$STATE_FILE" ]] || return 0
+  local battery ac v
+  battery=$(awk -F= '/^battery=/ {print $2}' "$STATE_FILE")
+  ac=$(awk -F= '/^ac=/ {print $2}' "$STATE_FILE")
+  for v in "$battery" "$ac"; do            # only 0/1 exist in the sudoers rule
+    if [[ ! "$v" =~ ^[01]$ ]]; then
+      mv -f "$STATE_FILE" "$STATE_FILE.corrupt"
+      echo "lidawake: saved Energy Mode unreadable, moved to $STATE_FILE.corrupt; Energy Mode left as-is." >&2
+      return 1
+    fi
+  done
+  pm -b lowpowermode "$battery"
+  pm -c lowpowermode "$ac"
+  rm -f "$STATE_FILE"
+  echo "Energy Mode restored (battery=$battery ac=$ac)."
+}
+
+# Bring Energy Mode in line with the preference while the mode is on.
+apply_energy_mode() {
+  if [[ "$(low_power_pref)" == "1" ]]; then
+    # Snapshot once, never over an existing one: a second 'on' would otherwise
+    # save our own forced value as the user's preference.
+    [[ -f "$STATE_FILE" ]] || snapshot_energy_mode
+    pm -a lowpowermode 1
+    echo "Energy Mode: Low on battery and AC."
+  else
+    restore_energy_mode || true
+  fi
+}
+
+cmd_on() {
+  pm -a disablesleep 1     # lid close no longer sleeps, on battery or AC
+  apply_energy_mode
+  echo "lidawake ON — lid close locks the screen; CPU, Wi-Fi and jobs keep running."
+  echo "Switches itself off below ${BATTERY_FLOOR}% on battery, at ${MAX_BATTERY_TEMP}°C battery temperature, or when the Mac overheats."
+  app_running || echo "warning: the LidAwake menu bar app isn't running, so the screen won't lock
+on lid close and nothing switches LidAwake off at ${BATTERY_FLOOR}% battery or when it overheats. Start it with:
+  open ~/Applications/LidAwake.app" >&2
+}
+
+cmd_off() {
+  # Energy Mode first: once sleep is re-enabled with the lid shut, the Mac
+  # sleeps immediately and anything after that waits for the next wake.
+  restore_energy_mode || true
+  pm -a disablesleep 0
+  echo "lidawake OFF — normal sleep restored."
+}
+
+cmd_toggle() {
+  if [[ "$(sleep_disabled)" == "1" ]]; then cmd_off; else cmd_on; fi
+}
+
+cmd_lowpower() {
+  case "${1:-}" in
+    on)  defaults write "$DEFAULTS_DOMAIN" LowPowerWhenOn -bool true ;;
+    off) defaults write "$DEFAULTS_DOMAIN" LowPowerWhenOn -bool false ;;
+    "")  ;;
+    *)   die "usage: lidawake lowpower [on|off]" ;;
+  esac
+  echo "Low Power while on: $([[ "$(low_power_pref)" == "1" ]] && echo on || echo off)"
+  # Changing the preference while the mode is on takes effect right away.
+  if [[ -n "${1:-}" && "$(sleep_disabled)" == "1" ]]; then apply_energy_mode; fi
+}
+
+cmd_status() {
+  local on batt pref temp
+  [[ "$(sleep_disabled)" == "1" ]] && on=ON || on=OFF
+  temp=$(battery_temp) || temp=""
+  [[ "$(low_power_pref)" == "1" ]] && pref=on || pref=off
+  batt=$($PMSET -g batt | awk -F'\t' 'NR == 2 {split($2, b, "; "); print b[1], b[2]}')
+
+  echo "lidawake:     $on"
+  echo "lid:          $(lid_closed && echo closed || echo open)"
+  echo "screen:       $(screen_locked && echo locked || echo unlocked)"
+  echo "power:        $($PMSET -g batt | head -1 | sed "s/Now drawing from //;s/'//g") ${batt}"
+  echo "temperature:  $([[ -n "$temp" ]] && echo "battery ${temp}°C" || echo 'no battery sensor')"
+  echo "energy mode:  battery=$(lpm b) ac=$(lpm c)   (1 = Low; forced while on: $pref)"
+  echo "auto-off:     below ${BATTERY_FLOOR}% on battery, at ${MAX_BATTERY_TEMP}°C battery, or when macOS reports serious thermal pressure"
+  echo "idle sleep:   $(awake_on_ac_held && echo 'blocked (AC power, lid open; held by the menu bar app)' ||
+                        echo 'normal (only blocked on AC power with the lid open, while the app runs)')"
+  echo "menu bar app: $(app_running && echo 'running (locks on lid close, battery and heat auto-off, awake on AC)' ||
+                        echo 'not running (no lock on lid close, no battery or heat auto-off, idle sleep on AC)')"
+}
+
+case "${1:-status}" in
+  on|start|enable)   cmd_on ;;
+  off|stop|disable)  cmd_off ;;
+  toggle)            cmd_toggle ;;
+  lowpower)          cmd_lowpower "${2:-}" ;;
+  status|-s|"")      cmd_status ;;
+  *) die "unknown command '$1' (use: on | off | toggle | lowpower [on|off] | status)" ;;
+esac
